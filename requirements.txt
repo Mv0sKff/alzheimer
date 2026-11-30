@@ -1,4 +1,6 @@
+huggingface_hub>=0.35,<2
 matplotlib>=3.10,<4
+monai>=1.6,<2
 numpy>=2.4,<3
 opencv-python-headless>=4.13,<5
 pandas>=3.0,<4

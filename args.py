@@ -2,7 +2,7 @@ import argparse
 import os
 from pathlib import Path
 
-from model import BACKBONES
+from model import BACKBONES, MEDICALNET_DEPTHS, is_3d
 
 
 def get_args():
@@ -12,7 +12,7 @@ def get_args():
         "--backbone",
         type=str,
         default="resnet18",
-        choices=list(BACKBONES),
+        choices=[*BACKBONES, *MEDICALNET_DEPTHS],
     )
 
     parser.add_argument(
@@ -30,14 +30,18 @@ def get_args():
     # Length of the learning rate schedule (it cannot change when resuming)
     parser.add_argument("--epochs", type=int, default=30)
 
-    parser.add_argument("--batch_size", type=int, default=32, choices=[16, 32, 64, 128])
+    # Default: 32 slices, or 8 volumes for the 3D backbones.
+    parser.add_argument(
+        "--batch_size", type=int, default=None, choices=[4, 8, 16, 32, 64, 128]
+    )
 
     parser.add_argument("--lr", type=float, default=1e-4)
 
     parser.add_argument("--weight_decay", type=float, default=1e-2)
 
     # Training slices drawn per subject in each epoch (see dataset.SubjectSampler).
-    parser.add_argument("--slices_per_subject", type=int, default=32)
+    # For the 3D backbones it counts whole volumes. Default: 32 slices or 4 volumes.
+    parser.add_argument("--slices_per_subject", type=int, default=None)
 
     # Linear learning rate warmup, followed by cosine decay to zero at --epochs.
     parser.add_argument("--warmup_epochs", type=int, default=1)
@@ -57,4 +61,10 @@ def get_args():
     # Mixed precision, only used on CUDA.
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    volumes = is_3d(args.backbone)
+    if args.batch_size is None:
+        args.batch_size = 8 if volumes else 32
+    if args.slices_per_subject is None:
+        args.slices_per_subject = 4 if volumes else 32
+    return args

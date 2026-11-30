@@ -9,8 +9,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from args import get_args
-from dataset import SubjectSampler, alzheimers_dataset, first_scan
-from model import MyModel
+from dataset import SubjectSampler, first_scan, make_dataset
+from model import MyModel, is_3d
 from summary import fold_number, summarize_folds
 from train import train_model
 from utils import seed_everything
@@ -76,8 +76,9 @@ for fold in folds:
     )
 
     # 3. Preparing dataset
-    train_dataset = alzheimers_dataset(train_set, augment=args.augment)
-    val_dataset = alzheimers_dataset(val_set)
+    volumes = is_3d(args.backbone)
+    train_dataset = make_dataset(train_set, volumes, augment=args.augment)
+    val_dataset = make_dataset(val_set, volumes)
 
     # 4. Create data loaders
     train_loader = DataLoader(
