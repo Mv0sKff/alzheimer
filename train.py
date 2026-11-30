@@ -1,4 +1,3 @@
-import copy
 import math
 from dataclasses import asdict
 
@@ -37,21 +36,16 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
     start_epoch = 0
     device = next(model.parameters()).device
     use_amp = args.amp and device.type == "cuda"
-    num_classes = NUM_CLASSES
     # SubjectSampler draws equally from every subject, so weight by subjects per class.
     subject_labels = train_loader.dataset.dataset.groupby("Subject")["Label"].first()
     fold_labels = torch.tensor(subject_labels.to_numpy())
-    counts = torch.bincount(fold_labels, minlength=num_classes).float()
-    class_weights = counts.sum() / (num_classes * counts.clamp(min=1))
-    criterion = nn.CrossEntropyLoss(
-        weight=class_weights.to(device), label_smoothing=args.label_smoothing
-    )
-    # Model selection uses the plain loss, so it does not depend on the smoothing.
-    val_criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
-    backbone_params, head_params = model.parameter_groups()
+    counts = torch.bincount(fold_labels, minlength=NUM_CLASSES).float()
+    class_weights = counts.sum() / (NUM_CLASSES * counts.clamp(min=1))
+    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device))
+    encoder_params, head_params = model.parameter_groups()
     optimizer = optim.AdamW(
         [
-            {"params": backbone_params, "lr": args.lr},
+            {"params": encoder_params, "lr": args.lr},
             {"params": head_params, "lr": args.lr * args.head_lr_mult},
         ],
         weight_decay=args.weight_decay,
@@ -64,10 +58,6 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
         ),
     )
     scaler = torch.amp.GradScaler(device.type, enabled=use_amp)
-    # Exponential moving average of the weights, validated and saved instead of the
-    # raw weights when --ema is above 0.
-    ema_model = copy.deepcopy(model).requires_grad_(False) if args.ema > 0 else None
-    eval_model = ema_model or model
     last_path = output_dir / f"last_fold_{fold}.pt"
     history_path = output_dir / f"history_fold_{fold}.csv"
     if last_path.exists():
@@ -76,8 +66,6 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         scaler.load_state_dict(state["scaler"])
-        if ema_model is not None:
-            ema_model.load_state_dict(state["ema"])
         train_history = History(**state["train_history"])
         val_history = History(**state["val_history"])
         lrs = state["lrs"]
@@ -117,8 +105,6 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
             scaler.step(optimizer)
             scaler.update()
             scheduler.step()
-            if ema_model is not None:
-                update_ema(ema_model, model, args.ema)
 
             running_loss += loss.item() * inputs.size(0)
             total += inputs.size(0)
@@ -132,9 +118,7 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
                 torch.cat(train_labels), torch.cat(train_logits), train_subjects
             ),
         )
-        val_history.append(
-            *validate_model(eval_model, val_loader, val_criterion, use_amp)
-        )
+        val_history.append(*validate_model(model, val_loader, criterion, use_amp))
 
         val_loss = val_history.loss[-1]
         lrs.append(lr)
@@ -144,7 +128,7 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
             if save:
                 output_dir.mkdir(parents=True, exist_ok=True)
                 torch.save(
-                    eval_model.state_dict(), output_dir / f"best_model_fold_{fold}.pt"
+                    model.state_dict(), output_dir / f"best_model_fold_{fold}.pt"
                 )
         else:
             epochs_without_improvement += 1
@@ -158,7 +142,6 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
                     "optimizer": optimizer.state_dict(),
                     "scheduler": scheduler.state_dict(),
                     "scaler": scaler.state_dict(),
-                    "ema": ema_model.state_dict() if ema_model is not None else None,
                     "train_history": asdict(train_history),
                     "val_history": asdict(val_history),
                     "lrs": lrs,
@@ -203,15 +186,6 @@ def train_model(model, train_loader, val_loader, fold, output_dir, args, save=Fa
                 name,
                 save_path=output_dir / f"fold_{fold}_{attr}.png",
             )
-
-
-@torch.no_grad()
-def update_ema(ema_model, model, decay):
-    for ema_param, param in zip(ema_model.parameters(), model.parameters()):
-        ema_param.lerp_(param, 1 - decay)
-    # BatchNorm statistics are copied as they are.
-    for ema_buffer, buffer in zip(ema_model.buffers(), model.buffers()):
-        ema_buffer.copy_(buffer)
 
 
 def validate_model(model, val_loader, criterion, use_amp=False):

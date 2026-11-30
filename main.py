@@ -9,8 +9,8 @@ import torch
 from torch.utils.data import DataLoader
 
 from args import get_args
-from dataset import SubjectSampler, first_scan, make_dataset, worker_init
-from model import MyModel, is_3d
+from dataset import SubjectSampler, first_scan, scan_dataset
+from model import MyModel
 from summary import fold_number, summarize_folds
 from train import train_model
 from utils import seed_everything
@@ -57,11 +57,8 @@ loader_options = {
     "num_workers": args.num_workers,
     "pin_memory": device.type == "cuda",
     "persistent_workers": args.num_workers > 0,
-    "worker_init_fn": worker_init,
 }
-volumes = is_3d(args.backbone)
-if volumes:
-    ensure_cache(args.csv_dir)
+ensure_cache(args.csv_dir)
 
 # 2. Iterate over each fold
 
@@ -81,16 +78,14 @@ for fold in folds:
     )
 
     # 3. Preparing dataset
-    train_dataset = make_dataset(
-        train_set, volumes, args.augment, args.volume_size, args.flip
-    )
-    val_dataset = make_dataset(val_set, volumes, size=args.volume_size)
+    train_dataset = scan_dataset(train_set, augment=args.augment)
+    val_dataset = scan_dataset(val_set)
 
     # 4. Create data loaders
     train_loader = DataLoader(
         train_dataset,
         sampler=SubjectSampler(
-            train_dataset.subjects, args.slices_per_subject, generator
+            train_dataset.subjects, args.scans_per_subject, generator
         ),
         drop_last=True,
         generator=generator,
@@ -99,13 +94,7 @@ for fold in folds:
     val_loader = DataLoader(val_dataset, **loader_options)
 
     # 5. Initializing the model
-    model = MyModel(
-        backbone=args.backbone,
-        slice_gap=args.slice_gap,
-        train_slices=args.train_slices,
-        dropout=args.dropout,
-        freeze_layers=args.freeze_layers,
-    ).to(device)
+    model = MyModel().to(device)
 
     # 6. Train the model
     train_model(
