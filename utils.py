@@ -29,11 +29,12 @@ def get_rng_state(generator=None):
 
 
 def set_rng_state(state, generator=None):
-    torch.set_rng_state(state["torch"])
+    # The states must be CPU tensors, also when the checkpoint was loaded to the GPU.
+    torch.set_rng_state(state["torch"].cpu())
     if state["cuda"] and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
     if generator is not None and state["loader"] is not None:
-        generator.set_state(state["loader"])
+        generator.set_state(state["loader"].cpu())
 
 
 def classification_metrics(labels, probs):
