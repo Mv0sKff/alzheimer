@@ -3,8 +3,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset, Sampler
 from torchvision.transforms import v2
+
+from volumes import VOLUMES_PATH, cache_rows, scan_ids
 
 ROOT = Path(__file__).resolve().parent
 # Statistics used to pretrain the torchvision IMAGENET1K_V1 ResNet weights.
@@ -21,16 +24,16 @@ TRAIN_AUGMENTATION = v2.Compose(
     ]
 )
 
-# The same in-plane affine change for every slice of a volume.
-VOLUME_AFFINE = v2.RandomAffine(degrees=10, translate=(0.05, 0.05), scale=(0.9, 1.1))
-# In-plane (height, width) of the volume slices. The source slices are 248 x 496
-# and stretched in width, so this also brings them closer to the real proportions.
-VOLUME_SLICE_SIZE = (144, 192)
 # Intensities (in 0..1) above this count as head, the rest as background.
 FOREGROUND_THRESHOLD = 0.05
 
 # DataLoader is already parallel so only 1 OpenCV thread
 cv2.setNumThreads(0)
+
+
+def worker_init(_):
+    """The DataLoader workers already run in parallel, so 1 torch thread each."""
+    torch.set_num_threads(1)
 
 
 def first_scan(df):
@@ -98,51 +101,104 @@ class alzheimers_dataset(Dataset):
 
         return {"image": img, "subject": self.subjects[idx], "target": self.labels[idx]}
 
+    def model_input(self, images):
+        return images
 
-def jitter_intensity(volume):
-    """Random brightness and contrast, the same for the whole volume."""
-    brightness, contrast = torch.empty(2).uniform_(0.8, 1.2).tolist()
-    volume = volume * brightness
-    mean = volume.mean()
-    return ((volume - mean) * contrast + mean).clamp(0, 1)
+
+def uniform(n, low, high, device):
+    return torch.empty(n, device=device).uniform_(low, high)
+
+
+def augment_volumes(x, flip):
+    """Training augmentation of a (B, D, H, W) batch in 0..1, on its device. Every
+    scan gets its own random change, the same for all of its slices."""
+    batch, depth = x.shape[:2]
+    device = x.device
+    # Shift by up to 2 slices, repeating the edge slices.
+    shift = torch.randint(-2, 3, (batch, 1), device=device)
+    index = (torch.arange(depth, device=device) - shift).clamp(0, depth - 1)
+    x = x.gather(1, index[:, :, None, None].expand_as(x))
+    # In-plane rotation up to 10 degrees, scaling 0.9 to 1.1, translation up to 5%.
+    angle = uniform(batch, -10, 10, device).deg2rad()
+    scale = uniform(batch, 0.9, 1.1, device)
+    cos, sin = angle.cos() / scale, angle.sin() / scale
+    theta = torch.stack(
+        [
+            torch.stack([cos, -sin, uniform(batch, -0.1, 0.1, device)], 1),
+            torch.stack([sin, cos, uniform(batch, -0.1, 0.1, device)], 1),
+        ],
+        1,
+    )
+    grid = F.affine_grid(theta, list(x.shape), align_corners=False)
+    x = F.grid_sample(x, grid, align_corners=False)
+    # Brightness, gamma and contrast.
+    brightness, contrast = (
+        uniform(batch, 0.8, 1.2, device).view(-1, 1, 1, 1) for _ in range(2)
+    )
+    gamma = uniform(batch, 0.8, 1.25, device).view(-1, 1, 1, 1)
+    x = (x * brightness).clamp(0, 1) ** gamma
+    mean = x.mean(dim=(1, 2, 3), keepdim=True)
+    x = ((x - mean) * contrast + mean).clamp(0, 1)
+    if flip:
+        flipped = torch.rand(batch, device=device) < 0.5
+        x = torch.where(flipped.view(-1, 1, 1, 1), x.flip(-1), x)
+    return x
+
+
+def normalize_volumes(x):
+    """Z-score every scan with its foreground statistics, like the MedicalNet
+    pretraining."""
+    foreground = (x > FOREGROUND_THRESHOLD).to(x.dtype)
+    count = foreground.sum(dim=(1, 2, 3), keepdim=True).clamp(min=2)
+    mean = (x * foreground).sum(dim=(1, 2, 3), keepdim=True) / count
+    var = (((x - mean) * foreground) ** 2).sum(dim=(1, 2, 3), keepdim=True) / (
+        count - 1
+    )
+    return (x - mean) / var.sqrt()
 
 
 class volume_dataset(Dataset):
-    """One item is a whole scan: its slices stacked to a (1, D, H, W) volume."""
+    """One item is a whole scan: its slices stacked to a uint8 (1, D, H, W) volume,
+    read from the cache built by volumes.py. Resizing, augmentation and
+    normalization run batched on the GPU in model_input."""
 
-    def __init__(self, dataset, augment=False):
-        scan = dataset["Path"].str.extract(r"_(MR\d+_mpr-\d+)_", expand=False)
-        scans = dataset.sort_values("Slice").groupby([dataset["Subject"], scan])
-        self.slice_paths = [paths.to_numpy() for _, paths in scans["Path"]]
-        # One row per scan, in the order of slice_paths.
-        self.dataset = scans[["Subject", "Label"]].first().reset_index(drop=True)
+    def __init__(self, dataset, augment=False, size=None, flip=False):
+        scans = dataset.groupby(scan_ids(dataset), sort=True)
+        # One row per scan.
+        self.dataset = scans[["Subject", "Label"]].first()
+        self.rows = cache_rows()[self.dataset.index].to_numpy()
+        self.dataset = self.dataset.reset_index(drop=True)
         self.augment = augment
+        self.size = size
+        self.flip = flip
         self.subjects = self.dataset["Subject"].to_numpy()
         self.labels = self.dataset["Label"].to_numpy()
+        # Opened in each worker, since a memmap would be copied when pickled.
+        self.volumes = None
 
     def __len__(self):
-        return len(self.slice_paths)
+        return len(self.rows)
 
     def __getitem__(self, idx):
-        height, width = VOLUME_SLICE_SIZE
-        slices = [
-            cv2.resize(read_img(path), (width, height), interpolation=cv2.INTER_AREA)
-            for path in self.slice_paths[idx]
-        ]
-        volume = torch.from_numpy(np.stack(slices)).float().div(255)
-        if self.augment:
-            volume = jitter_intensity(VOLUME_AFFINE(volume))
-
-        # Like the MedicalNet pretraining: z-score with the foreground statistics.
-        foreground = volume[volume > FOREGROUND_THRESHOLD]
-        volume = (volume - foreground.mean()) / foreground.std()
-
+        if self.volumes is None:
+            self.volumes = np.load(VOLUMES_PATH, mmap_mode="r")
+        volume = torch.from_numpy(np.array(self.volumes[self.rows[idx]]))
         return {
             "image": volume.unsqueeze(0),
             "subject": self.subjects[idx],
             "target": self.labels[idx],
         }
 
+    def model_input(self, images):
+        x = images[:, 0].float().div(255)
+        if self.size is not None:
+            x = F.interpolate(x, size=list(self.size), mode="bilinear", antialias=True)
+        if self.augment:
+            x = augment_volumes(x, self.flip)
+        return normalize_volumes(x).unsqueeze(1)
 
-def make_dataset(dataset, volumes, augment=False):
-    return (volume_dataset if volumes else alzheimers_dataset)(dataset, augment)
+
+def make_dataset(dataset, volumes, augment=False, size=None, flip=False):
+    if volumes:
+        return volume_dataset(dataset, augment, size, flip)
+    return alzheimers_dataset(dataset, augment)
