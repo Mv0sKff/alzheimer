@@ -15,7 +15,10 @@ VOLUMES_PATH = CACHE_DIR / "volumes.npy"
 INDEX_PATH = CACHE_DIR / "volumes_index.csv"
 # The head ends before x = 464 in every scan, the rest is background.
 CROP_WIDTH = 464
-# The source slices are stretched 2x in width, so halving it restores the proportions.
+# The source slices draw 1 mm (front to back, width) and 1.25 mm (left to right,
+# height) voxels the same size, so they are stretched 1.25x in width. Halving the
+# width overcorrects: the heads are about 0.62x their true front-to-back length.
+# Width 464 // 1.25 would keep the true proportions
 SLICE_SIZE = (248, CROP_WIDTH // 2)
 SLICES_PER_SCAN = 61
 
