@@ -105,6 +105,8 @@ for fold in folds:
         args=args,
         save=True,
     )
+    # Stop the persistent workers now, since at interpreter exit they can hang.
+    del train_loader, val_loader
 
 # 7. Summarize the validation results across folds
 summarize_folds(run_dir)
