@@ -9,12 +9,14 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 from schemas import CLASSES
 
 ROOT = Path(__file__).resolve().parent
+MODERATE = "Moderate Dementia"
 FILENAME_RE = re.compile(r"^(OAS1_\d{4})_MR\d+_(mpr-\d+)_(\d+)\.jpg$")
 
 
-def scan_images(data_dir):
+def scan_images(data_dir, classes=CLASSES, label_of=None):
     rows = []
-    for label, cls in enumerate(CLASSES):
+    for cls in classes:
+        label = CLASSES.index(label_of or cls)
         for path in sorted((data_dir / cls).glob("*.jpg")):
             match = FILENAME_RE.match(path.name)
             if match is None:
@@ -27,7 +29,7 @@ def scan_images(data_dir):
                     "Scan": scan,
                     "Slice": int(slice_idx),
                     "Label": label,
-                    "Class": cls,
+                    "Class": CLASSES[label],
                 }
             )
     return pd.DataFrame(rows)
@@ -55,6 +57,7 @@ def main():
     args = parser.parse_args()
 
     images = scan_images(args.data_dir)
+    moderate = scan_images(args.data_dir, [MODERATE], label_of=CLASSES[-1])
     subjects = images.groupby("Subject")["Label"].unique()
     conflicting = subjects[subjects.map(len) > 1]
     if not conflicting.empty:
@@ -80,7 +83,9 @@ def main():
     ):
         train_ids = dev_subjects["Subject"].iloc[train_idx]
         val_ids = dev_subjects["Subject"].iloc[val_idx]
-        train = images[images["Subject"].isin(train_ids)]
+        # The few Moderate Dementia subjects only go to training, labelled Mild
+        # Dementia, so the test set and validation folds do not depend on them.
+        train = pd.concat([images[images["Subject"].isin(train_ids)], moderate])
         val = images[images["Subject"].isin(val_ids)]
         train.to_csv(args.out_dir / f"train_fold_{fold}.csv", index=False)
         val.to_csv(args.out_dir / f"val_fold_{fold}.csv", index=False)
